@@ -190,6 +190,33 @@ def read_ply_and_export_matrix(file_path):
 
     return data_matrix
 
+
+def read_ply_and_pad(file_path, target_n):
+    """Read PLY and pad to target_n splats with invisible dummy rows.
+
+    Dummy row layout (raw PLY value space; compress.py applies exp/sigmoid downstream):
+        x,y,z,nx,ny,nz           = 0
+        f_dc_0..2 + f_rest_0..44 = copy of first real splat (avoids VQ black cluster)
+        opacity (logit, col 54)  = -20  -> sigmoid -> ~2e-9
+        scale_0..2 (log, 55..57) = -50  -> exp    -> ~1e-22
+        rot_0..3 (58..61)        = (1,0,0,0); write_ply_rot re-normalizes
+    """
+    data = read_ply_and_export_matrix(file_path)
+    cur_n = data.shape[0]
+    if cur_n >= target_n:
+        return data
+    pad_n = target_n - cur_n
+    pad = np.zeros((pad_n, data.shape[1]), dtype=data.dtype)
+    pad[:, 0:3]   = 0.0
+    pad[:, 3:6]   = 0.0
+    pad[:, 54]    = -20.0
+    pad[:, 55:58] = -50.0
+    pad[:, 58:62] = [1.0, 0.0, 0.0, 0.0]
+    if cur_n > 0:
+        pad[:, 6:54] = data[0:1, 6:54]
+    return np.concatenate([data, pad], axis=0)
+
+
 def decompress_data(index_value_pairs, data):
     # Initialize an empty numpy array with the original shape
     for index, value in index_value_pairs:
@@ -313,6 +340,23 @@ dgs_dict["ply_offset"] = start_all
 with open(os.path.join(args.output_path,f"{args.data_name}.dgs"), 'w') as f:
     json.dump(dgs_dict, f, ensure_ascii=False, indent=2)
 
+# Global padding pre-pass: find max splat count across all frames so every
+# frame in every block can be padded to that count. This is required for the
+# Unity renderer to allocate a single GPU buffer size that matches every
+# frame's PLY vertex count (DynGsplatAssetImporter uses Math.Max across all
+# frames for the asset-level SplatCount).
+print("Counting vertices across all frames for global padding...")
+_frame_counts = []
+for _i in tqdm(range(start_all, end_all + 1)):
+    _ply = PlyData.read(os.path.join(data_path, f"point_cloud_{_i}.ply"))
+    _frame_counts.append(len(_ply.elements[0]))
+    del _ply
+global_max = max(_frame_counts)
+_min_count = min(_frame_counts)
+_extra = sum(global_max - c for c in _frame_counts)
+print(f"Global max splat count: {global_max}  (min: {_min_count})")
+print(f"Padding: {_extra} dummy splats total across {len(_frame_counts)} frames")
+
 for seg in range(0,num_block):
     print(seg ,"in",num_block)
     start = seg*len_block+start_all
@@ -331,7 +375,7 @@ for seg in range(0,num_block):
 
     for i in tqdm(range(start,end)):
         ply_data = os.path.join(data_path,"point_cloud_{}.ply".format(i))
-        data = read_ply_and_export_matrix(ply_data)
+        data = read_ply_and_pad(ply_data, global_max)
 
         data_sh=copy.deepcopy(data[...,6:54])
         sh=copy.deepcopy(data[...,6:54])
